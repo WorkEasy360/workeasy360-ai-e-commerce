@@ -7,6 +7,14 @@ export interface VerifiedIdentity {
   issuer: string;
   subject: string;
   displayName?: string;
+  /** The WorkEasy360 organization the sign-in was made for, when the provider asserts one. */
+  organizationId?: string;
+}
+
+/** A verified OpenID Connect Back-Channel Logout token: end every session of this identity. */
+export interface LogoutRequest {
+  issuer: string;
+  subject: string;
 }
 
 /** Opaque per-login state (PKCE verifier, state, nonce) kept by the caller between redirects. */
@@ -19,9 +27,11 @@ export interface LoginTransaction {
 
 export interface IdentityProvider {
   /** Builds the authorization redirect and the state that must survive until the callback. */
-  beginLogin(): Promise<{ authorizationUrl: URL; transaction: LoginTransaction }>;
+  beginLogin(options?: { organization?: string }): Promise<{ authorizationUrl: URL; transaction: LoginTransaction }>;
   /** Validates the callback (state, nonce, code exchange, ID token) and returns the verified identity. */
   completeLogin(callbackUrl: URL, transaction: LoginTransaction): Promise<VerifiedIdentity>;
   /** Whether sign-in can start now (the provider is reachable and configured); assumed true when absent. */
   isAvailable?(): Promise<boolean>;
+  /** Verifies a back-channel logout token; absent when the provider does not send them. Throws when invalid. */
+  verifyLogoutToken?(token: string): Promise<LogoutRequest>;
 }

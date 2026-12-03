@@ -1,4 +1,4 @@
-export type { IdentityProvider, LoginTransaction, VerifiedIdentity } from "./identity.js";
+export type { IdentityProvider, LoginTransaction, LogoutRequest, VerifiedIdentity } from "./identity.js";
 export {
   STORE_PERMISSIONS,
   STORE_ROLES,

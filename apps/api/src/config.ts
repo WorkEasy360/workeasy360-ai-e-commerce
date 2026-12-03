@@ -20,6 +20,13 @@ const ConfigSchema = z
     OIDC_ISSUER_URL: z.preprocess(unsetIfEmpty, z.url().optional()),
     OIDC_CLIENT_ID: z.preprocess(unsetIfEmpty, z.string().min(1).optional()),
     OIDC_CLIENT_SECRET: z.preprocess(unsetIfEmpty, z.string().min(1).optional()),
+    /** `private_key_jwt` instead of a secret (WorkEasy360 Accounts): a PEM file path and the key id registered for it. */
+    OIDC_PRIVATE_KEY_FILE: z.preprocess(unsetIfEmpty, z.string().min(1).optional()),
+    OIDC_KEY_ID: z.preprocess(unsetIfEmpty, z.string().min(1).max(200).optional()),
+    /** Space-separated scopes requested at sign-in. */
+    OIDC_SCOPES: z.preprocess(unsetIfEmpty, z.string().regex(/^openid( [a-z_]+)*$/).default("openid profile email")),
+    /** WorkEasy360 catalog code; when set, ID tokens must carry it as `product_code` and name an `organization_id`. */
+    OIDC_PRODUCT_CODE: z.preprocess(unsetIfEmpty, z.string().min(1).max(100).optional()),
     ADMIN_PUBLIC_URL: z.url(),
     /** Public origin of the storefront app: shop links point here. */
     STOREFRONT_PUBLIC_URL: z.url().default("http://localhost:3001"),
@@ -66,9 +73,16 @@ const ConfigSchema = z
     ASSISTANT_DAILY_LIMIT: z.coerce.number().int().min(1).max(100_000).default(200),
   })
   .superRefine((config, ctx) => {
-    const oidc = [config.OIDC_ISSUER_URL, config.OIDC_CLIENT_ID, config.OIDC_CLIENT_SECRET].filter(Boolean).length;
+    const credential = config.OIDC_CLIENT_SECRET ?? config.OIDC_PRIVATE_KEY_FILE;
+    const oidc = [config.OIDC_ISSUER_URL, config.OIDC_CLIENT_ID, credential].filter(Boolean).length;
     if (oidc !== 0 && oidc !== 3) {
-      ctx.addIssue({ code: "custom", path: ["OIDC_ISSUER_URL"], message: "set OIDC_ISSUER_URL, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET together, or none of them" });
+      ctx.addIssue({ code: "custom", path: ["OIDC_ISSUER_URL"], message: "set OIDC_ISSUER_URL, OIDC_CLIENT_ID and one credential (OIDC_CLIENT_SECRET or OIDC_PRIVATE_KEY_FILE) together, or none of them" });
+    }
+    if (config.OIDC_CLIENT_SECRET && config.OIDC_PRIVATE_KEY_FILE) {
+      ctx.addIssue({ code: "custom", path: ["OIDC_PRIVATE_KEY_FILE"], message: "set OIDC_CLIENT_SECRET or OIDC_PRIVATE_KEY_FILE, not both" });
+    }
+    if (!config.OIDC_PRIVATE_KEY_FILE !== !config.OIDC_KEY_ID) {
+      ctx.addIssue({ code: "custom", path: ["OIDC_KEY_ID"], message: "set OIDC_PRIVATE_KEY_FILE and OIDC_KEY_ID together" });
     }
     if (!config.OBJECT_STORAGE_ACCESS_KEY !== !config.OBJECT_STORAGE_SECRET_KEY) {
       ctx.addIssue({ code: "custom", path: ["OBJECT_STORAGE_SECRET_KEY"], message: "set both OBJECT_STORAGE_ACCESS_KEY and OBJECT_STORAGE_SECRET_KEY, or neither" });

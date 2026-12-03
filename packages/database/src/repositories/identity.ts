@@ -139,6 +139,21 @@ export async function revokeSession(db: Db, session: { sessionId: string; userId
   );
 }
 
+/** Back-channel logout: revokes every active session of the user with this issuer + subject. Returns how many. */
+export async function revokeSessionsForIdentity(db: Db, issuer: string, subject: string): Promise<number> {
+  const userId = await findUserId(db, issuer, subject);
+  if (!userId) return 0;
+  const result = await withContext(db, { userId }, (trx) =>
+    trx
+      .updateTable("auth_sessions")
+      .set({ revoked_at: new Date() })
+      .where("user_id", "=", userId)
+      .where("revoked_at", "is", null)
+      .executeTakeFirst(),
+  );
+  return Number(result.numUpdatedRows);
+}
+
 export interface UserProfile {
   id: string;
   displayName: string | null;

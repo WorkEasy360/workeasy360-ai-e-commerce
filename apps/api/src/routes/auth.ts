@@ -1,4 +1,4 @@
-import { Router, type Response } from "express";
+import express, { Router, type Response } from "express";
 import { z } from "zod";
 import type { IdentityProvider } from "@workeasy/auth";
 import { identityRepo, type Db } from "@workeasy/database";
@@ -8,6 +8,7 @@ import { clearCookie, parseCookies, serializeCookie } from "../http/cookies.js";
 import { sendProblem } from "../http/problem.js";
 import { requestLog } from "../http/request-context.js";
 import { requireSameOrigin } from "../http/same-origin.js";
+import { ORGANIZATION_ID } from "../identity/oidc-provider.js";
 import { LOGIN_TRANSACTION_MAX_AGE_MS, sealLoginTransaction, unsealLoginTransaction } from "../identity/login-transaction.js";
 import {
   createAttemptLimiter,
@@ -51,9 +52,13 @@ function signInRouter(options: SignInOptions): Router {
   router.get("/login", async (req, res) => {
     const log = requestLog(res, logger);
     const returnTo = options.parseReturnTo(req.query.returnTo);
+    // WorkEasy360's "Open" adds ?organization=<uuid>; it is a hint the ID token must confirm.
+    const organization = typeof req.query.organization === "string" && ORGANIZATION_ID.test(req.query.organization)
+      ? req.query.organization
+      : undefined;
     let started;
     try {
-      started = await identityProvider.beginLogin();
+      started = await identityProvider.beginLogin(organization ? { organization } : undefined);
     } catch (err) {
       log.error({ err }, "identity provider unavailable");
       sendProblem(res, 503, "IDENTITY_PROVIDER_UNAVAILABLE", "Sign-in is temporarily unavailable");
@@ -95,7 +100,7 @@ function signInRouter(options: SignInOptions): Router {
         "Set-Cookie",
         serializeCookie(sessionCookie, session.token, { path: "/", secure, maxAgeSeconds: options.sessionTtlMs / 1000 }),
       );
-      log.info({ userId, sessionId: session.sessionId }, "user signed in");
+      log.info({ userId, sessionId: session.sessionId, organizationId: identity.organizationId }, "user signed in");
       res.redirect(303, options.home(returnTo));
     } catch (err) {
       // Log the failure class only; never tokens, codes or claims.
@@ -115,6 +120,29 @@ function signInRouter(options: SignInOptions): Router {
     res.append("Set-Cookie", clearCookie(sessionCookie, { path: "/", secure }));
     res.set("Cache-Control", "no-store");
     res.redirect(303, options.home(options.parseReturnTo(req.query.returnTo)));
+  });
+
+  // OpenID Connect Back-Channel Logout 1.0: the provider ends this identity's sessions here.
+  // Server to server, so no cookie and no same-origin check; the signed token is the authorization.
+  router.post("/backchannel-logout", express.urlencoded({ extended: false, limit: "16kb" }), async (req, res) => {
+    const log = requestLog(res, logger);
+    res.set("Cache-Control", "no-store");
+    const token = (req.body as Record<string, unknown> | undefined)?.logout_token;
+    if (!identityProvider.verifyLogoutToken || typeof token !== "string") {
+      res.status(400).json({ error: "invalid_request" });
+      return;
+    }
+    let request;
+    try {
+      request = await identityProvider.verifyLogoutToken(token);
+    } catch (err) {
+      log.warn({ err }, "back-channel logout token refused");
+      res.status(400).json({ error: "invalid_request" });
+      return;
+    }
+    const revoked = await identityRepo.revokeSessionsForIdentity(db, request.issuer, request.subject);
+    log.info({ revoked }, "back-channel logout");
+    res.status(200).end();
   });
 
   return router;

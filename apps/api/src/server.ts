@@ -3,6 +3,7 @@ import { createDb } from "@workeasy/database";
 import { createObjectStore } from "@workeasy/files";
 import { parseSecretKey } from "@workeasy/payments";
 import { createLogger } from "@workeasy/observability";
+import { readFileSync } from "node:fs";
 import { sql } from "kysely";
 import { createApp } from "./app.js";
 import { loadConfig } from "./config.js";
@@ -48,11 +49,15 @@ const app = createApp({
     secretsKey: config.SECRETS_ENCRYPTION_KEY ? parseSecretKey(config.SECRETS_ENCRYPTION_KEY) : undefined,
   },
   identityProvider:
-    config.OIDC_ISSUER_URL && config.OIDC_CLIENT_ID && config.OIDC_CLIENT_SECRET
+    config.OIDC_ISSUER_URL && config.OIDC_CLIENT_ID && (config.OIDC_CLIENT_SECRET || config.OIDC_PRIVATE_KEY_FILE)
       ? createOidcIdentityProvider({
           issuerUrl: config.OIDC_ISSUER_URL,
           clientId: config.OIDC_CLIENT_ID,
-          clientSecret: config.OIDC_CLIENT_SECRET,
+          credential: config.OIDC_PRIVATE_KEY_FILE
+            ? { kind: "private_key_jwt", privateKeyPem: readFileSync(config.OIDC_PRIVATE_KEY_FILE, "utf8"), keyId: config.OIDC_KEY_ID ?? "" }
+            : { kind: "secret", clientSecret: config.OIDC_CLIENT_SECRET ?? "" },
+          scopes: config.OIDC_SCOPES,
+          ...(config.OIDC_PRODUCT_CODE ? { productCode: config.OIDC_PRODUCT_CODE } : {}),
           redirectUri: new URL("/auth/callback", adminOrigin).toString(),
           // Config validation already requires https in production.
           allowInsecureRequests: config.NODE_ENV !== "production" && new URL(config.OIDC_ISSUER_URL).protocol === "http:",
