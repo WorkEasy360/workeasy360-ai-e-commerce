@@ -7,14 +7,15 @@ One EC2 server runs the app with Docker Compose: Caddy (HTTPS), the admin, the s
 - **Email:** Amazon SES.
 - **Settings:** one AWS Secrets Manager secret.
 
-GitHub Actions builds one Docker image per commit and deploys it over SSH. The server files are in `infra/aws/`, and the workflow is `.github/workflows/deploy-aws.yml`.
+GitHub Actions builds one Docker image per commit and deploys it through AWS Systems Manager; the shared host has no inbound port open (Cloudflare Tunnel), so there is no SSH. The server files are in `infra/aws/`, and the workflow is `.github/workflows/deploy-aws.yml`.
 
 ## How a release goes out
 
 1. **CI** (`.github/workflows/ci.yml`) runs on every push: lint, typecheck, tests, build, bundle checks, the accessibility audit and the page budgets.
 2. When CI passes on `main`, **Deploy to AWS**:
-   - builds `ghcr.io/<owner>/workeasy-commerce:<commit>` and copies `infra/aws/` to `/opt/workeasy-commerce` on the server;
-   - runs `deploy.sh`, which reads the settings secret, migrates the database, starts the new release and waits for every health check;
+   - builds `ghcr.io/<owner>/workeasy-commerce:<commit>`;
+   - signs in to AWS with a short-lived GitHub OpenID Connect token and sends the SSM command `WorkEasyCommerce-Deploy`, which runs `./deploy.sh <image>` in the Commerce folder on the host and nothing else;
+   - `deploy.sh` which reads the settings secret, migrates the database, starts the new release and waits for every health check;
    - if the new release isn't healthy within five minutes, puts the previous one back.
 
 On the server:
@@ -65,19 +66,31 @@ The examples use `ap-south-1` (Mumbai). Use your region throughout.
    - Fill in a copy of `infra/aws/env.example`.
    - Store it as the secret `workeasy-commerce/production/env`, in the server's region.
 
-## GitHub setup
+## GitHub and AWS setup (once)
 
-Add these under the repository's **Settings → Secrets and variables → Actions**:
+GitHub stores no AWS keys and no SSH key. On your own computer, with temporary AWS credentials, in the host's region:
 
-| Kind | Name | Value |
-|---|---|---|
-| Secret | `EC2_HOST` | The Elastic IP |
-| Secret | `EC2_USER` | `ubuntu` |
-| Secret | `EC2_SSH_KEY` | The whole private key (`.pem`) |
-| Secret | `EC2_KNOWN_HOSTS` | Output of `ssh-keyscan <elastic-ip>` (recommended) |
-| Variable | `DOMAIN` | The admin address, e.g. `admin.13-233-10-20.sslip.io`, checked after each deploy |
+1. If the account has no GitHub identity provider yet:
+   `aws iam create-open-id-connect-provider --url https://token.actions.githubusercontent.com --client-id-list sts.amazonaws.com`
+2. The SSM document. Replace `DEPLOY_DIR` in `infra/aws/iam/ssm-deploy-document.json` with the Commerce folder on the host (the one holding `deploy.sh`, `docker-compose.yml` and `.env`), then:
+   `aws ssm create-document --name WorkEasyCommerce-Deploy --document-type Command --document-format JSON --content file://infra/aws/iam/ssm-deploy-document.json`
+   (after a later change: `aws ssm update-document ... --document-version '$LATEST'`, then `update-document-default-version`).
+3. The role. Fill in `ACCOUNT_ID`, `REGION` and `INSTANCE_ID` in `github-deploy-trust.json` and `github-deploy-policy.json`, then:
+   `aws iam create-role --role-name github-workeasy-commerce-deploy --assume-role-policy-document file://infra/aws/iam/github-deploy-trust.json --max-session-duration 3600`
+   `aws iam put-role-policy --role-name github-workeasy-commerce-deploy --policy-name deploy --policy-document file://infra/aws/iam/github-deploy-policy.json`
+   Only `main` of this repository can use the role, and only to run that one document on that one host.
+4. The package `workeasy-commerce` on GitHub must be **public**, so the host pulls it without a login (the code is already public).
 
-Until `EC2_HOST` is set, the deploy workflow does nothing.
+Then add these repository **variables** (Settings → Secrets and variables → Actions → Variables):
+
+| Name | Value |
+|---|---|
+| `AWS_DEPLOY_ROLE_ARN` | `arn:aws:iam::<account>:role/github-workeasy-commerce-deploy` |
+| `AWS_REGION` | `ap-south-1` |
+| `DEPLOY_INSTANCE_ID` | The shared host's instance id |
+| `DOMAIN` | Optional: the admin address, checked at `/healthz` after each deploy |
+
+Until `AWS_DEPLOY_ROLE_ARN` is set, the deploy workflow does nothing. The old `EC2_*` secrets are no longer used and can be deleted.
 
 ## Addresses
 
@@ -101,7 +114,6 @@ Shortcuts taken for the first deploy, to tighten later:
 
 - **Quarantine bucket CORS allows uploads from any website** (`"AllowedOrigins": ["*"]`). Uploads still need a short-lived signed link that only the app issues, so this is safe for testing. Before launch, restrict it to the admin address: `infra/aws/iam/quarantine-cors.json`, with `ADMIN_DOMAIN` filled in. Change it again whenever the admin address changes, for example when moving from sslip.io to the real domain.
 - **Addresses are sslip.io names.** Move to the real domain as described under Addresses.
-- **SSH (port 22) is open to one IP.** GitHub Actions deploys over SSH, so it can't simply be closed. Options: allow GitHub's runner ranges, or switch deploys to AWS Systems Manager.
 
 ## Accessibility and performance checks
 

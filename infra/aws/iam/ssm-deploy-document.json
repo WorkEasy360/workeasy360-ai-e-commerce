@@ -1,0 +1,22 @@
+{
+  "schemaVersion": "2.2",
+  "description": "Deploys one WorkEasy Commerce image on the shared host. Accepts only a Commerce image from this repository's registry.",
+  "parameters": {
+    "Image": {
+      "type": "String",
+      "description": "ghcr.io/workeasy360/workeasy-commerce:<40-character commit>",
+      "allowedPattern": "^ghcr\\.io/workeasy360/workeasy-commerce:[0-9a-f]{40}$"
+    }
+  },
+  "mainSteps": [
+    {
+      "action": "aws:runShellScript",
+      "name": "deploy",
+      "inputs": {
+        "timeoutSeconds": "1500",
+        "workingDirectory": "DEPLOY_DIR",
+        "runCommand": ["./deploy.sh '{{ Image }}'"]
+      }
+    }
+  ]
+}

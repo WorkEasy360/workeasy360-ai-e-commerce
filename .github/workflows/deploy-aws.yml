@@ -1,18 +1,20 @@
-# Deploys to the AWS EC2 server over SSH (docs/deployment.md).
+# Deploys to the shared AWS host through AWS Systems Manager (docs/deployment.md).
+# No inbound port is open on the host (Cloudflare Tunnel), so there is no SSH.
 # Every push to main whose CI run succeeds is built into an image, pushed to
-# GitHub's container registry, and deployed on the server. Run it by hand
+# GitHub's container registry, and deployed: GitHub signs in to AWS with a
+# short-lived OpenID Connect token (no stored AWS keys) and may run exactly one
+# thing on the host, the SSM document WorkEasyCommerce-Deploy, which accepts only
+# a Commerce image of this repository (infra/aws/iam/). Run it by hand
 # (Actions -> Deploy to AWS -> Run workflow) to redeploy main.
 #
-# Repository secrets (Settings -> Secrets and variables -> Actions -> Secrets):
-#   EC2_HOST          the server's Elastic IP or DNS name
-#   EC2_USER          the SSH user, e.g. ubuntu
-#   EC2_SSH_KEY       its private key (the whole .pem file)
-#   EC2_KNOWN_HOSTS   optional: output of `ssh-keyscan <host>`, checked against the server.
-#                     Without it the host key is read on each run (trust on first use).
-# Repository variable:
-#   DOMAIN            the admin's address, e.g. admin.13-233-10-20.sslip.io; checked after deploying
-# The app's settings and passwords are not in GitHub: the server reads them
-# from AWS Secrets Manager with its IAM role. Until EC2_HOST is set, this workflow does nothing.
+# Repository variables (Settings -> Secrets and variables -> Actions -> Variables):
+#   AWS_DEPLOY_ROLE_ARN  the role from infra/aws/iam/github-deploy-*.json
+#   AWS_REGION           the host's region, e.g. ap-south-1
+#   DEPLOY_INSTANCE_ID   the shared host's EC2 instance id
+#   DOMAIN               optional: the admin's address; /healthz is checked after deploying
+# No secret is needed. The image must be pullable without a login (a public
+# package); the app's settings come from AWS Secrets Manager on the host.
+# Until AWS_DEPLOY_ROLE_ARN is set, this workflow does nothing.
 name: Deploy to AWS
 
 on:
@@ -41,16 +43,17 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
     env:
       COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
-      - name: Check the server is configured
+      - name: Check the deploy is configured
         id: configured
         env:
-          HOST: ${{ secrets.EC2_HOST }}
+          ROLE: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
         run: |
-          if [ -z "$HOST" ]; then
-            echo "EC2_HOST is not set; skipping the deploy."
+          if [ -z "$ROLE" ]; then
+            echo "AWS_DEPLOY_ROLE_ARN is not set; skipping the deploy."
             echo "ok=false" >> "$GITHUB_OUTPUT"
           else
             echo "ok=true" >> "$GITHUB_OUTPUT"
@@ -79,36 +82,52 @@ jobs:
             docker push "$image"
           fi
 
-      - name: Deploy on the server over SSH
+      - name: Check the host can pull the image without a login
+        if: steps.configured.outputs.ok == 'true'
+        run: |
+          docker logout ghcr.io > /dev/null
+          if ! docker manifest inspect "$IMAGE" > /dev/null 2>&1; then
+            echo "::error::$IMAGE cannot be pulled anonymously. Make the workeasy-commerce package public (Packages -> workeasy-commerce -> Package settings -> Change visibility)."
+            exit 1
+          fi
+
+      - name: Deploy on the host through AWS Systems Manager
         if: steps.configured.outputs.ok == 'true'
         env:
-          HOST: ${{ secrets.EC2_HOST }}
-          SSH_USER: ${{ secrets.EC2_USER }}
-          SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
-          KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ROLE: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          INSTANCE: ${{ vars.DEPLOY_INSTANCE_ID }}
         run: |
           set -euo pipefail
-          install -m 700 -d ~/.ssh
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
-          if [ -n "$KNOWN_HOSTS" ]; then
-            printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-          else
-            ssh-keyscan -T 15 "$HOST" > ~/.ssh/known_hosts 2>/dev/null
-          fi
-          target="${SSH_USER:-ubuntu}@$HOST"
-          ssh_() { ssh -i ~/.ssh/deploy -o StrictHostKeyChecking=yes -o ConnectTimeout=20 "$target" "$@"; }
+          [ -n "$AWS_REGION" ] && [ -n "$INSTANCE" ] || { echo "::error::set AWS_REGION and DEPLOY_INSTANCE_ID"; exit 1; }
+          # Short-lived AWS credentials from GitHub's OpenID Connect token; nothing is stored.
+          token=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          echo "::add-mask::$token"
+          read -r key secret session < <(aws sts assume-role-with-web-identity --region "$AWS_REGION" \
+            --role-arn "$ROLE" --role-session-name "commerce-deploy-${COMMIT:0:12}" \
+            --web-identity-token "$token" --duration-seconds 3600 \
+            --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text)
+          echo "::add-mask::$secret"; echo "::add-mask::$session"
+          export AWS_ACCESS_KEY_ID=$key AWS_SECRET_ACCESS_KEY=$secret AWS_SESSION_TOKEN=$session
 
-          # Server files for this release, then into place as root.
-          scp -i ~/.ssh/deploy -o StrictHostKeyChecking=yes infra/aws/docker-compose.yml infra/aws/Caddyfile infra/aws/deploy.sh "$target:/tmp/"
-          ssh_ "sudo install -d -m 700 /opt/workeasy-commerce && cd /tmp && sudo install -m 644 docker-compose.yml Caddyfile /opt/workeasy-commerce/ && sudo install -m 755 deploy.sh /opt/workeasy-commerce/ && rm -f docker-compose.yml Caddyfile deploy.sh"
-
-          # The registry token is valid only for this job: used for the pull, then removed.
-          echo "$TOKEN" | ssh_ "sudo docker login ghcr.io -u '$GITHUB_ACTOR' --password-stdin > /dev/null"
-          status=0
-          ssh_ "sudo /opt/workeasy-commerce/deploy.sh '$IMAGE'" || status=$?
-          ssh_ "sudo docker logout ghcr.io > /dev/null" || true
-          exit $status
+          id=$(aws ssm send-command --region "$AWS_REGION" --instance-ids "$INSTANCE" \
+            --document-name WorkEasyCommerce-Deploy --comment "commerce ${COMMIT:0:12}" \
+            --parameters "$(jq -cn --arg image "$IMAGE" '{Image: [$image]}')" \
+            --query Command.CommandId --output text)
+          echo "SSM command $id"
+          # Wait up to 25 minutes (the document's own timeout), then print the host's output.
+          status=Pending
+          for _ in $(seq 1 150); do
+            sleep 10
+            status=$(aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$id" \
+              --instance-id "$INSTANCE" --query Status --output text 2>/dev/null || echo Pending)
+            case "$status" in Pending|InProgress|Delayed) continue ;; *) break ;; esac
+          done
+          aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$id" --instance-id "$INSTANCE" \
+            --query '[StandardOutputContent,StandardErrorContent]' --output text || true
+          echo "Result: $status"
+          [ "$status" = Success ]
 
       - name: Check the site from outside
         if: steps.configured.outputs.ok == 'true' && vars.DOMAIN != ''
@@ -121,5 +140,5 @@ jobs:
             [ "$code" = 200 ] && exit 0
             sleep 10
           done
-          echo "The site did not answer 200. The release is running on the server; check DNS, ports 80/443 and the certificate."
+          echo "The site did not answer 200. The release is running on the host; check the Cloudflare Tunnel and DNS."
           exit 1
