@@ -5,9 +5,21 @@ import { NextResponse, type NextRequest } from "next/server";
  * belongs to: "/" shows /s/<slug>, "/p/tea" shows /s/<slug>/p/tea. The
  * platform's own host (and localhost) pass through untouched. Lookups are
  * cached briefly in memory; the API answers only for verified domains.
+ *
+ * STOREFRONT_HOST_ALIASES (optional, comma-separated hostnames) names other
+ * addresses of the platform's own storefront, e.g. an old domain the hosting
+ * gateway still routes here and health-checks: shop.workeasy360.com next to
+ * commerce.workeasy360.com.
  */
 const API_INTERNAL_URL = process.env.API_INTERNAL_URL ?? "http://127.0.0.1:4000";
-const PLATFORM_HOSTS = new Set(["localhost", "127.0.0.1", new URL(process.env.STOREFRONT_PUBLIC_URL ?? "http://localhost:3001").hostname]);
+export function platformHosts(env: { STOREFRONT_PUBLIC_URL?: string | undefined; STOREFRONT_HOST_ALIASES?: string | undefined }): Set<string> {
+  const aliases = (env.STOREFRONT_HOST_ALIASES ?? "")
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter((h) => /^[a-z0-9.-]{1,253}$/.test(h));
+  return new Set(["localhost", "127.0.0.1", new URL(env.STOREFRONT_PUBLIC_URL ?? "http://localhost:3001").hostname, ...aliases]);
+}
+const PLATFORM_HOSTS = platformHosts({ STOREFRONT_PUBLIC_URL: process.env.STOREFRONT_PUBLIC_URL, STOREFRONT_HOST_ALIASES: process.env.STOREFRONT_HOST_ALIASES });
 const TTL_MS = 60_000;
 const cache = new Map<string, { slug: string | null; at: number }>();
 
