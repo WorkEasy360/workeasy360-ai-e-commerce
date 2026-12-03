@@ -32,20 +32,20 @@ describe("back-channel logout token", () => {
   });
 
   it.each([
-    ["another issuer", { ...valid, iss: "https://evil.test" }],
-    ["another audience", { ...valid, aud: "other" }],
-    ["no logout event", { ...valid, events: {} }],
-    ["a nonce", { ...valid, nonce: "n" }],
-    ["no sub", { ...valid, sub: undefined }],
-    ["no jti", { ...valid, jti: undefined }],
-    ["an old iat", { ...valid, iat: now / 1000 - 3600 }],
-  ])("refuses a token with %s", async (_name, claims) => {
-    await expect(verifyLogoutToken(token(claims), opts)).rejects.toThrow();
+    ["another issuer", { ...valid, iss: "https://evil.test" }, "wrong logout token issuer"],
+    ["another audience", { ...valid, aud: "other" }, "wrong logout token audience"],
+    ["no logout event", { ...valid, events: {} }, "not a logout event"],
+    ["a nonce", { ...valid, nonce: "n" }, "logout token must not carry a nonce"],
+    ["no sub", { ...valid, sub: undefined }, "logout token without sub"],
+    ["no jti", { ...valid, jti: undefined }, "logout token without jti"],
+    ["an old iat", { ...valid, iat: now / 1000 - 3600 }, "stale logout token"],
+  ])("refuses a token with %s", async (_name, claims, message) => {
+    await expect(verifyLogoutToken(token(claims), opts)).rejects.toThrow(message);
   });
 
   it("refuses a wrong typ and a tampered signature", async () => {
-    await expect(verifyLogoutToken(token(valid, { typ: "JWT" }), opts)).rejects.toThrow();
+    await expect(verifyLogoutToken(token(valid, { typ: "JWT" }), opts)).rejects.toThrow("wrong logout token type");
     const t = token(valid);
-    await expect(verifyLogoutToken(`${t.slice(0, -4)}AAAA`, opts)).rejects.toThrow();
+    await expect(verifyLogoutToken(`${t.slice(0, -4)}AAAA`, opts)).rejects.toThrow("bad logout token signature");
   });
 });
