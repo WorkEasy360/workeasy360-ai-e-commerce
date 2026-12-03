@@ -39,7 +39,7 @@ async function clientAuth(credential: OidcClientCredential): Promise<oidc.Client
         : undefined;
   if (!algorithm) throw new Error("The OIDC private key must be RSA or EC P-256.");
   const key = await webcrypto.subtle.importKey("pkcs8", der, algorithm, false, ["sign"]);
-  return oidc.PrivateKeyJwt({ key: key as CryptoKey, kid: credential.keyId });
+  return oidc.PrivateKeyJwt({ key, kid: credential.keyId } as Parameters<typeof oidc.PrivateKeyJwt>[0]);
 }
 
 /**
