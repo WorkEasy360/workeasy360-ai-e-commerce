@@ -1,20 +1,18 @@
-# Deploys to the shared AWS host through AWS Systems Manager (docs/deployment.md).
-# No inbound port is open on the host (Cloudflare Tunnel), so there is no SSH.
-# Every push to main whose CI run succeeds is built into an image, pushed to
-# GitHub's container registry, and deployed: GitHub signs in to AWS with a
-# short-lived OpenID Connect token (no stored AWS keys) and may run exactly one
-# thing on the host, the SSM document WorkEasyCommerce-Deploy, which accepts only
-# a Commerce image of this repository (infra/aws/iam/). Run it by hand
-# (Actions -> Deploy to AWS -> Run workflow) to redeploy main.
+# Deploys WorkEasy Commerce to the shared WorkEasy360 host the way the platform runs every product
+# (docs/deployment.md). Every push to main whose CI run succeeds is deployed automatically:
 #
-# Repository variables (Settings -> Secrets and variables -> Actions -> Variables):
-#   AWS_DEPLOY_ROLE_ARN  the role from infra/aws/iam/github-deploy-*.json
-#   AWS_REGION           the host's region, e.g. ap-south-1
-#   DEPLOY_INSTANCE_ID   the shared host's EC2 instance id
-#   DOMAIN               optional: the admin's address; /healthz is checked after deploying
-# No secret is needed. The image must be pullable without a login (a public
-# package); the app's settings come from AWS Secrets Manager on the host.
-# Until AWS_DEPLOY_ROLE_ARN is set, this workflow does nothing.
+#   build   GitHub signs in to AWS with a short-lived OpenID Connect token as we360-commerce-ci-push
+#           (trusted for this repository's main branch only; may push only to ECR workeasy360/commerce/app),
+#           builds the image and pushes it as <commit>-amd64.
+#   deploy  In the "production" environment, signs in as we360-commerce-deploy (trusted for that
+#           environment only; may run only WE360-Deploy-commerce and WE360-Rollback-commerce on the
+#           shared-1 host) and runs WE360-Deploy-commerce with the image's digest. On the host,
+#           deploy-project.sh backs up the database, runs migrations, starts the release, checks its
+#           health and puts the previous release back if it isn't healthy.
+#
+# No AWS keys, no SSH key and no repository variables are stored: the roles, the SSM documents and the
+# ECR repository are created by WorkEasy360/workeasy360-infrastructure. Run it by hand (Actions ->
+# Deploy to AWS -> Run workflow) to redeploy main.
 name: Deploy to AWS
 
 on:
@@ -31,114 +29,133 @@ concurrency:
   group: deploy-aws-commerce
   cancel-in-progress: false
 
+env:
+  AWS_REGION: ap-south-1
+  ECR_REGISTRY: 993191529937.dkr.ecr.ap-south-1.amazonaws.com
+  ECR_REPOSITORY: workeasy360/commerce/app
+  PUSH_ROLE_ARN: arn:aws:iam::993191529937:role/we360-commerce-ci-push
+  DEPLOY_ROLE_ARN: arn:aws:iam::993191529937:role/we360-commerce-deploy
+  HOST_TAG: shared-1
+  COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
+
 jobs:
-  deploy:
-    name: Build and deploy to production
+  build:
+    name: Build and push the image to ECR
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
        (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     permissions:
       contents: read
-      packages: write
       id-token: write
-    env:
-      COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
+    outputs:
+      image: ${{ steps.push.outputs.image }}
     steps:
-      - name: Check the deploy is configured
-        id: configured
-        env:
-          ROLE: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
-        run: |
-          if [ -z "$ROLE" ]; then
-            echo "AWS_DEPLOY_ROLE_ARN is not set; skipping the deploy."
-            echo "ok=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "ok=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.configured.outputs.ok == 'true'
         with:
           persist-credentials: false
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ env.COMMIT }}
 
-      - name: Build and push the image (skipped if this commit is already built)
-        if: steps.configured.outputs.ok == 'true'
-        env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Sign in to AWS (ECR push role)
         run: |
           set -euo pipefail
-          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
-          image="ghcr.io/$owner/workeasy-commerce:$COMMIT"
-          echo "IMAGE=$image" >> "$GITHUB_ENV"
-          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          if docker manifest inspect "$image" > /dev/null 2>&1; then
-            echo "$image already exists"
-          else
-            docker build --pull -t "$image" .
-            docker push "$image"
-          fi
-
-      - name: Check the host can pull the image without a login
-        if: steps.configured.outputs.ok == 'true'
-        run: |
-          docker logout ghcr.io > /dev/null
-          if ! docker manifest inspect "$IMAGE" > /dev/null 2>&1; then
-            echo "::error::$IMAGE cannot be pulled anonymously. Make the workeasy-commerce package public (Packages -> workeasy-commerce -> Package settings -> Change visibility)."
-            exit 1
-          fi
-
-      - name: Deploy on the host through AWS Systems Manager
-        if: steps.configured.outputs.ok == 'true'
-        env:
-          ROLE: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
-          AWS_REGION: ${{ vars.AWS_REGION }}
-          INSTANCE: ${{ vars.DEPLOY_INSTANCE_ID }}
-        run: |
-          set -euo pipefail
-          [ -n "$AWS_REGION" ] && [ -n "$INSTANCE" ] || { echo "::error::set AWS_REGION and DEPLOY_INSTANCE_ID"; exit 1; }
-          # Short-lived AWS credentials from GitHub's OpenID Connect token; nothing is stored.
+          # Short-lived credentials from GitHub's OpenID Connect token; nothing is stored.
           token=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
           echo "::add-mask::$token"
           read -r key secret session < <(aws sts assume-role-with-web-identity --region "$AWS_REGION" \
-            --role-arn "$ROLE" --role-session-name "commerce-deploy-${COMMIT:0:12}" \
+            --role-arn "$PUSH_ROLE_ARN" --role-session-name "commerce-build-${COMMIT:0:12}" \
             --web-identity-token "$token" --duration-seconds 3600 \
             --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text)
           echo "::add-mask::$secret"; echo "::add-mask::$session"
-          export AWS_ACCESS_KEY_ID=$key AWS_SECRET_ACCESS_KEY=$secret AWS_SESSION_TOKEN=$session
+          { echo "AWS_ACCESS_KEY_ID=$key"; echo "AWS_SECRET_ACCESS_KEY=$secret"; echo "AWS_SESSION_TOKEN=$session"; } >> "$GITHUB_ENV"
 
-          id=$(aws ssm send-command --region "$AWS_REGION" --instance-ids "$INSTANCE" \
-            --document-name WorkEasyCommerce-Deploy --comment "commerce ${COMMIT:0:12}" \
-            --parameters "$(jq -cn --arg image "$IMAGE" '{Image: [$image]}')" \
+      - name: Build and push (skipped if this commit is already in ECR)
+        id: push
+        run: |
+          set -euo pipefail
+          # The platform's tag style: <commit>-amd64. The host deploys by digest, never by tag.
+          tag="${COMMIT}-amd64"
+          aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+          if aws ecr describe-images --region "$AWS_REGION" --repository-name "$ECR_REPOSITORY" --image-ids imageTag="$tag" > /dev/null 2>&1; then
+            echo "$ECR_REPOSITORY:$tag already exists"
+          else
+            docker build --pull --platform linux/amd64 -t "$ECR_REGISTRY/$ECR_REPOSITORY:$tag" .
+            docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$tag"
+          fi
+          digest=$(aws ecr describe-images --region "$AWS_REGION" --repository-name "$ECR_REPOSITORY" \
+            --image-ids imageTag="$tag" --query 'imageDetails[0].imageDigest' --output text)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for $tag"; exit 1; }
+          echo "image=$ECR_REGISTRY/$ECR_REPOSITORY@$digest" >> "$GITHUB_OUTPUT"
+          echo "Image: $ECR_REGISTRY/$ECR_REPOSITORY:$tag ($digest)"
+
+  deploy:
+    name: Deploy on the shared host
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # we360-commerce-deploy trusts only this environment.
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      IMAGE: ${{ needs.build.outputs.image }}
+    steps:
+      - name: Sign in to AWS (deploy role)
+        run: |
+          set -euo pipefail
+          token=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          echo "::add-mask::$token"
+          read -r key secret session < <(aws sts assume-role-with-web-identity --region "$AWS_REGION" \
+            --role-arn "$DEPLOY_ROLE_ARN" --role-session-name "commerce-deploy-${COMMIT:0:12}" \
+            --web-identity-token "$token" --duration-seconds 3600 \
+            --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text)
+          echo "::add-mask::$secret"; echo "::add-mask::$session"
+          { echo "AWS_ACCESS_KEY_ID=$key"; echo "AWS_SECRET_ACCESS_KEY=$secret"; echo "AWS_SESSION_TOKEN=$session"; } >> "$GITHUB_ENV"
+
+      - name: Deploy through WE360-Deploy-commerce
+        run: |
+          set -euo pipefail
+          instance=$(aws ec2 describe-instances --region "$AWS_REGION" \
+            --filters "Name=tag:we360:host,Values=$HOST_TAG" Name=instance-state-name,Values=running \
+            --query 'Reservations[].Instances[].InstanceId' --output text)
+          [[ "$instance" =~ ^i-[0-9a-f]+$ ]] || { echo "::error::expected exactly one running $HOST_TAG host, found '$instance'"; exit 1; }
+          id=$(aws ssm send-command --region "$AWS_REGION" --instance-ids "$instance" \
+            --document-name WE360-Deploy-commerce --comment "commerce ${COMMIT:0:12}" \
+            --parameters "$(jq -cn --arg images "app=$IMAGE" --arg sha "$COMMIT" '{images: [$images], releaseSha: [$sha]}')" \
             --query Command.CommandId --output text)
-          echo "SSM command $id"
-          # Wait up to 25 minutes (the document's own timeout), then print the host's output.
+          echo "SSM command $id on $instance"
+          # Wait up to 30 minutes (the document's own timeout), then print the host's output.
           status=Pending
-          for _ in $(seq 1 150); do
+          for _ in $(seq 1 180); do
             sleep 10
             status=$(aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$id" \
-              --instance-id "$INSTANCE" --query Status --output text 2>/dev/null || echo Pending)
+              --instance-id "$instance" --query Status --output text 2>/dev/null || echo Pending)
             case "$status" in Pending|InProgress|Delayed) continue ;; *) break ;; esac
           done
-          aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$id" --instance-id "$INSTANCE" \
+          aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$id" --instance-id "$instance" \
             --query '[StandardOutputContent,StandardErrorContent]' --output text || true
           echo "Result: $status"
-          [ "$status" = Success ]
+          # deploy-project.sh exits 2 when a migration fails (the running release is unchanged), 3 when the new
+          # release was unhealthy and the previous one was put back, 4 when that rollback failed too.
+          [ "$status" = Success ] || { echo "::error::deploy did not succeed ($status); see the host output above"; exit 1; }
 
       - name: Check the site from outside
-        if: steps.configured.outputs.ok == 'true' && vars.DOMAIN != ''
-        env:
-          DOMAIN: ${{ vars.DOMAIN }}
         run: |
-          for i in 1 2 3 4 5 6; do
-            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "https://$DOMAIN/healthz" || true)
-            echo "https://$DOMAIN/healthz -> $code"
-            [ "$code" = 200 ] && exit 0
-            sleep 10
+          set -euo pipefail
+          ok=true
+          for url in https://commerce-admin.workeasy360.com/healthz https://commerce.workeasy360.com/healthz; do
+            code=000
+            for _ in $(seq 1 12); do
+              code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "$url" || true)
+              [ "$code" = 200 ] && break
+              sleep 5
+            done
+            echo "$url -> $code"
+            [ "$code" = 200 ] || ok=false
           done
-          echo "The site did not answer 200. The release is running on the host; check the Cloudflare Tunnel and DNS."
-          exit 1
+          $ok || { echo "::error::the site does not answer from outside"; exit 1; }
