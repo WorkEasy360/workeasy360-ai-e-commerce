@@ -40,7 +40,10 @@ describe("WorkEasy360 configuration", () => {
     [{ WORKEASY360_ISSUER: "http://127.0.0.1:8031/" }, /must not end with a slash/],
     [{ WORKEASY360_ISSUER: "http://accounts.example.test" }, /must use https/],
     [{ WORKEASY360_KEY_ID: "" }, /together, or none of them/],
-    [{ WORKEASY360_SCOPES: "openid profile" }, /must include openid and email/],
+    [{ WORKEASY360_SCOPES: "openid profile" }, /must include openid, email and organization/],
+    [{ WORKEASY360_SCOPES: "openid email profile" }, /must include openid, email and organization/],
+    // Only a store's creator is its owner: no setting can make everyone who joins one.
+    [{ WORKEASY360_DEFAULT_ROLE: "owner" }, /WORKEASY360_DEFAULT_ROLE/],
     [{ WORKEASY360_REDIRECT_URI: "http://localhost:3000/auth/callback" }, /must be http:\/\/localhost:3000\/auth\/workeasy360\/callback/],
     [{ WORKEASY360_POST_LOGOUT_REDIRECT_URI: "https://elsewhere.example/" }, /must be on the admin origin/],
     [{ OIDC_ISSUER_URL: "http://127.0.0.1:8031", OIDC_CLIENT_ID: "x", OIDC_CLIENT_SECRET: "y" }, /must not be the WorkEasy360 issuer/],
@@ -50,6 +53,11 @@ describe("WorkEasy360 configuration", () => {
 
   it("refuses SSO-only without WorkEasy360, and plain http in production", () => {
     expect(() => loadConfig({ ...base, WORKEASY360_SSO_ONLY: "true" })).toThrow(/needs WorkEasy360 sign-in/);
+    // Exactly one issuer once WorkEasy360 is the only way in.
+    expect(() =>
+      loadConfig({ ...base, ...w360, WORKEASY360_SSO_ONLY: "true", OIDC_ISSUER_URL: "http://127.0.0.1:5556/dex", OIDC_CLIENT_ID: "x", OIDC_CLIENT_SECRET: "y" }),
+    ).toThrow(/must be unset when WORKEASY360_SSO_ONLY is true/);
+    expect(loadConfig({ ...base, ...w360, WORKEASY360_SSO_ONLY: "true", WORKEASY360_DEFAULT_ROLE: "analyst" }).WORKEASY360_DEFAULT_ROLE).toBe("analyst");
     expect(() =>
       loadConfig({ ...base, ...w360, NODE_ENV: "production", SESSION_COOKIE_SECURE: "true", ADMIN_PUBLIC_URL: "https://admin.example.test", STOREFRONT_PUBLIC_URL: "https://shop.example.test" }),
     ).toThrow(/must use https \(plain http only for a loopback provider outside production\)[\s\S]*at WORKEASY360_ISSUER/);

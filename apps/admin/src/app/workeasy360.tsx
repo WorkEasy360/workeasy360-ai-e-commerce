@@ -17,30 +17,30 @@ export const SSO_ERROR_MESSAGES: Record<string, string> = {
   refused: "WorkEasy360 did not complete the sign-in. Please try again.",
   invalid_token: "The sign-in could not be verified. Please try again; if it keeps happening, contact support.",
   wrong_product: "This sign-in was meant for another WorkEasy360 product.",
-  no_organization: "Choose an organization in WorkEasy360, then open Workeasy AI Commerce again.",
+  no_organization: "Choose an organization in WorkEasy360, then open WorkEasy Commerce again.",
   email_unverified: "Verify your email address in WorkEasy360, then sign in again.",
-  wrong_organization: "You signed in to a different organization than the one you opened. Open Workeasy AI Commerce from that organization again.",
+  wrong_organization: "You signed in to a different organization than the one you opened. Open WorkEasy Commerce from that organization again.",
   membership_inactive: "Your access to this organization has ended. Ask one of its administrators.",
   organization_inactive: "This organization cannot be signed in to. Contact your administrator.",
-  integration_suspended: "Workeasy AI Commerce is not available through WorkEasy360 at the moment. Contact WorkEasy360 support.",
+  integration_suspended: "WorkEasy Commerce is not available through WorkEasy360 at the moment. Contact WorkEasy360 support.",
   access_policy_denied: "Your organization's sign-in policy did not allow this sign-in. Open WorkEasy360 to see what it needs.",
-  access_unverified: "Workeasy AI Commerce cannot confirm your access with WorkEasy360 right now. Please try again in a few minutes.",
+  access_unverified: "WorkEasy Commerce cannot confirm your access with WorkEasy360 right now. Please try again in a few minutes.",
   membership_revoked: "A store administrator removed you from your organization's stores. Ask them to add you again.",
-  no_store: "Your organization has no store in Workeasy AI Commerce yet. Ask your administrator to contact support.",
+  no_store: "Your organization has no store in WorkEasy Commerce yet. Ask your administrator to contact support.",
   identity_conflict: "Your account needs a quick fix by support before you can sign in (identity move pending).",
 };
 
 /** The entitlement reasons with a page of their own, and what each offers. */
 const ACCESS_PAGES: Record<string, { title: string; text: string; purchase: boolean }> = {
-  not_entitled: { title: "Your organization doesn't have Workeasy AI Commerce yet", text: "An owner can add it to your organization in WorkEasy360.", purchase: true },
-  expired: { title: "Your organization's Workeasy AI Commerce subscription has ended", text: "An owner can renew it in WorkEasy360.", purchase: true },
-  suspended: { title: "Your organization's access to Workeasy AI Commerce is suspended", text: "Contact your administrator.", purchase: false },
-  read_only: { title: "Workeasy AI Commerce is read-only for your organization", text: "You can still view and export; an owner can renew to make changes again.", purchase: true },
+  not_entitled: { title: "Your organization doesn't have WorkEasy Commerce yet", text: "An owner can add it to your organization in WorkEasy360.", purchase: true },
+  expired: { title: "Your organization's WorkEasy Commerce subscription has ended", text: "An owner can renew it in WorkEasy360.", purchase: true },
+  suspended: { title: "Your organization's access to WorkEasy Commerce is suspended", text: "Contact your administrator.", purchase: false },
+  read_only: { title: "WorkEasy Commerce is read-only for your organization", text: "You can still view and export; an owner can renew to make changes again.", purchase: true },
   membership_inactive: { title: "Your access has ended", text: "Ask an administrator of your organization in WorkEasy360.", purchase: false },
-  no_seat: { title: "You don't have a Workeasy AI Commerce seat", text: "Ask an administrator of your organization for a seat.", purchase: false },
+  no_seat: { title: "You don't have a WorkEasy Commerce seat", text: "Ask an administrator of your organization for a seat, or add seats in the WorkEasy360 Store.", purchase: true },
 };
 
-const FALLBACK_PAGE = { title: "Your access to Workeasy AI Commerce has ended", text: "An owner of your organization can renew it in WorkEasy360.", purchase: true };
+const FALLBACK_PAGE = { title: "Your access to WorkEasy Commerce has ended", text: "An owner of your organization can renew it in WorkEasy360.", purchase: true };
 
 /** "No access": a denial at sign-in (`sso_error=not_entitled`) or later (403 WORKEASY360_ACCESS_ENDED). */
 export function NoAccess({ reason, signedIn }: { reason?: string | undefined; signedIn: boolean }) {
@@ -59,7 +59,7 @@ export function NoAccess({ reason, signedIn }: { reason?: string | undefined; si
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
         {page.purchase && purchaseUrl && (
           <a className="c-btn c-btn-brand" href={purchaseUrl} rel="noopener">
-            Get Workeasy AI Commerce in WorkEasy360
+            Go to the WorkEasy360 Store
           </a>
         )}
         {signedIn ? <SignOutButtons workeasy360 /> : <a className="c-btn" href="/">Back to sign-in</a>}
@@ -69,7 +69,7 @@ export function NoAccess({ reason, signedIn }: { reason?: string | undefined; si
 }
 
 /**
- * Sign-out ends the Workeasy AI Commerce session only. For a WorkEasy360 session the
+ * Sign-out ends the WorkEasy Commerce session only. For a WorkEasy360 session the
  * second button also sends the browser to WorkEasy360, which asks the person
  * to confirm before it signs them out there too.
  */

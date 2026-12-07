@@ -97,7 +97,7 @@ export function StoreShell({ storeId, children }: { storeId: string; children: R
         {state.unverified ? (
           <div className="c-empty" style={{ maxWidth: 440 }} role="alert">
             <h2>We can't confirm your access right now</h2>
-            <p>Workeasy AI Commerce cannot reach WorkEasy360 to confirm your organization's access. Try again in a few minutes.</p>
+            <p>WorkEasy Commerce cannot reach WorkEasy360 to confirm your organization's access. Try again in a few minutes.</p>
             <a className="c-btn c-btn-brand" href={pathname}>
               Try again
             </a>

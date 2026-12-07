@@ -39,6 +39,8 @@ export interface IdTokenTampering {
   productCode?: string;
   /** Sign with a key that is not in the key set. */
   foreignKey?: boolean;
+  /** Issued ten minutes ago and expired five minutes ago. */
+  expired?: boolean;
   typ?: string;
   /** Extra or replaced claims. */
   claims?: Record<string, unknown>;
@@ -270,7 +272,7 @@ export class FakeWorkeasy360 {
 
   private async idToken(pending: PendingCode): Promise<string> {
     const { person, tampering } = pending;
-    const now = Math.floor(Date.now() / 1000);
+    const now = Math.floor(Date.now() / 1000) - (tampering.expired ? 600 : 0);
     const claims: Record<string, unknown> = {
       typ: tampering.typ ?? "id_token",
       nonce: tampering.nonce ?? pending.nonce,

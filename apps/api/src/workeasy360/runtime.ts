@@ -1,7 +1,8 @@
-import { workeasy360Repo, type Db, type MembershipRole } from "@workeasy/database";
+import { workeasy360Repo, type Db } from "@workeasy/database";
 import type { Logger } from "@workeasy/observability";
 import { Workeasy360Client, type Workeasy360ClientOptions } from "./client.js";
 import { EntitlementCache, type AnswerStore } from "./entitlements.js";
+import type { JoinRole } from "./roles.js";
 
 /** What the routes need to know about this deployment's WorkEasy360 integration. */
 export interface Workeasy360Settings {
@@ -14,8 +15,8 @@ export interface Workeasy360Settings {
   postLogoutRedirectUri: string;
   /** WORKEASY360_SSO_ONLY: password and generic single sign-on are off, and their sessions are refused. */
   ssoOnly: boolean;
-  /** The role someone gets in an organization's store they do not belong to yet (WORKEASY360_DEFAULT_ROLE). */
-  defaultRole: MembershipRole;
+  /** The role someone gets in an organization's store they do not belong to yet, without a known product_role (WORKEASY360_DEFAULT_ROLE). Never owner. */
+  defaultRole: JoinRole;
   /** Whether an organization's people may create its stores in the admin (WORKEASY360_PROVISION_STORES). */
   provisionStores: boolean;
   /** Shown on the "no access" page as the way to get the product. */

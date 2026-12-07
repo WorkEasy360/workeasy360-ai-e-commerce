@@ -46,11 +46,11 @@ export function storeGate(db: Db, runtime: Workeasy360Runtime | undefined): Requ
 
     const access = await runtime.entitlements.check(organizationId, { subject: session.provider === "workeasy360" ? session.workeasy360Subject : undefined });
     if (access.status === "refused") {
-      sendProblem(res, 403, "WORKEASY360_ACCESS_UNVERIFIED", "Workeasy AI Commerce cannot confirm your access with WorkEasy360 right now. Try again in a few minutes");
+      sendProblem(res, 403, "WORKEASY360_ACCESS_UNVERIFIED", "WorkEasy Commerce cannot confirm your access with WorkEasy360 right now. Try again in a few minutes");
       return;
     }
     if (!access.allowed) {
-      sendProblem(res, 403, "WORKEASY360_ACCESS_ENDED", "Your organization's access to Workeasy AI Commerce has ended", { reason: access.reason });
+      sendProblem(res, 403, "WORKEASY360_ACCESS_ENDED", "Your organization's access to WorkEasy Commerce has ended", { reason: access.reason });
       return;
     }
     if (!SAFE_METHODS.has(req.method) && !access.writeAllowed) {

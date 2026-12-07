@@ -68,7 +68,10 @@ export function SessionPanel({
 
   if (state.kind === "signed-out") {
     // WorkEasy360 said this organization (or person) has no access: a purchase path, not a sign-in error.
-    if (ssoError === "not_entitled") return <NoAccess reason={reason} signedIn={false} />;
+    // Without a reason (the provider's product_not_entitled), the organization simply doesn't have the product.
+    if (ssoError === "not_entitled") return <NoAccess reason={reason ?? "not_entitled"} signedIn={false} />;
+    // The provider's product_no_seat (ADR-074 §1): a page of its own, with the way to the WorkEasy360 Store.
+    if (ssoError === "no_seat") return <NoAccess reason="no_seat" signedIn={false} />;
     return <SignIn signInFailed={signInFailed} {...(returnTo ? { returnTo } : {})} {...(ssoError ? { ssoError } : {})} />;
   }
 

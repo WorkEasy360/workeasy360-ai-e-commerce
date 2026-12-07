@@ -15,6 +15,7 @@ import { publicV1Router } from "./routes/public-v1.js";
 import { webhooksRouter } from "./routes/webhooks.js";
 import type { LaunchFeature } from "./contract/schemas.js";
 import type { Workeasy360Runtime } from "./workeasy360/runtime.js";
+import { workeasy360WellKnown } from "./workeasy360/routes.js";
 
 /** JSON body cap for non-upload routes. */
 const JSON_BODY_LIMIT = "1mb";
@@ -87,6 +88,8 @@ export function createApp(deps: AppDependencies): Express {
 
   app.use("/health", healthRouter(deps.readinessChecks, deps.isDraining));
   app.use("/auth", authRouter(deps));
+  // WorkEasy360 automatic setup (ADR-074 §3): what this deployment registered, and its public key.
+  if (deps.workeasy360) app.get("/.well-known/workeasy360-sso", workeasy360WellKnown(deps.workeasy360, deps.settings.adminOrigin, deps.logger));
   app.use("/api/v1", apiV1Router(deps));
   app.use("/public/v1", publicV1Router(deps));
 

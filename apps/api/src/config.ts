@@ -48,11 +48,14 @@ const ConfigSchema = z
     WORKEASY360_SCOPES: z.preprocess(unsetIfEmpty, z.string().default("openid email profile organization")),
     /** true: WorkEasy360 is the only way into the admin; password and generic sign-in, and their sessions, are refused. */
     WORKEASY360_SSO_ONLY: z.stringbool().default(false),
-    /** The role someone gets in an organization's store they do not belong to yet; a store's creator is its owner. */
-    WORKEASY360_DEFAULT_ROLE: z.preprocess(unsetIfEmpty, z.enum(STORE_ROLES).default("staff")),
+    /**
+     * The role someone gets in an organization's store they do not belong to yet, when the ID token's
+     * product_role names none this product knows. Never owner: only a store's creator is its owner.
+     */
+    WORKEASY360_DEFAULT_ROLE: z.preprocess(unsetIfEmpty, z.enum(STORE_ROLES.filter((r): r is Exclude<(typeof STORE_ROLES)[number], "owner"> => r !== "owner") as [Exclude<(typeof STORE_ROLES)[number], "owner">, ...Exclude<(typeof STORE_ROLES)[number], "owner">[]]).default("staff")),
     /** false: an organization's people cannot create stores; only stores linked by the operator can be signed in to. */
     WORKEASY360_PROVISION_STORES: z.stringbool().default(true),
-    /** Shown on the "no access" page; defaults to the issuer. */
+    /** The WorkEasy360 Store, linked from the "no access" pages (e.g. https://store.workeasy360.com); defaults to the issuer. */
     WORKEASY360_PURCHASE_URL: z.preprocess(unsetIfEmpty, z.url().optional()),
     ADMIN_PUBLIC_URL: z.url(),
     /** Public origin of the storefront app: shop links point here. */
@@ -115,6 +118,10 @@ const ConfigSchema = z
     if (config.WORKEASY360_SSO_ONLY && !config.WORKEASY360_ISSUER) {
       ctx.addIssue({ code: "custom", path: ["WORKEASY360_SSO_ONLY"], message: "needs WorkEasy360 sign-in to be configured" });
     }
+    // A product trusts exactly one issuer (onboarding, "Issuer and rollback"): no second provider once WorkEasy360 is the only way in.
+    if (config.WORKEASY360_SSO_ONLY && oidc > 0) {
+      ctx.addIssue({ code: "custom", path: ["OIDC_ISSUER_URL"], message: "must be unset when WORKEASY360_SSO_ONLY is true" });
+    }
     if (config.WORKEASY360_ISSUER) {
       const issuer = config.WORKEASY360_ISSUER;
       // Compared by exact string equality: a trailing slash would break every sign-in.
@@ -137,9 +144,9 @@ const ConfigSchema = z
         ctx.addIssue({ code: "custom", path: ["WORKEASY360_POST_LOGOUT_REDIRECT_URI"], message: "must be on the admin origin" });
       }
       const scopes = config.WORKEASY360_SCOPES.split(" ").filter(Boolean);
-      if (!scopes.includes("openid") || !scopes.includes("email")) {
-        // email_verified, which every sign-in requires, is released with the email scope.
-        ctx.addIssue({ code: "custom", path: ["WORKEASY360_SCOPES"], message: "must include openid and email" });
+      if (!scopes.includes("openid") || !scopes.includes("email") || !scopes.includes("organization")) {
+        // email_verified, which every sign-in requires, comes with email; organization_id with organization.
+        ctx.addIssue({ code: "custom", path: ["WORKEASY360_SCOPES"], message: "must include openid, email and organization" });
       }
     }
     if (!config.OBJECT_STORAGE_ACCESS_KEY !== !config.OBJECT_STORAGE_SECRET_KEY) {

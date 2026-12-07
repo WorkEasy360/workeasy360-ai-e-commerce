@@ -1,4 +1,4 @@
-import { createHash, createPrivateKey, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   createRemoteJWKSet,
   decodeProtectedHeader,
@@ -37,6 +37,11 @@ const ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** How long a server-to-server call to the provider may take. */
 const REQUEST_TIMEOUT_SECONDS = 10;
+/** ADR-078: a product_role claim is accepted only in this shape; anything else counts as absent. */
+export const PRODUCT_ROLE_PATTERN = /^[a-z][a-z0-9_]{1,31}$/;
+/** ADR-074 §3: the automatic-setup proof's JOSE type, and the longest life the platform accepts for it. */
+export const SETUP_PROOF_TYPE = "w360-sso-setup+jwt";
+const SETUP_PROOF_LIFETIME_SECONDS = 120;
 
 export type Workeasy360ErrorCode =
   /** Discovery, the key set or an endpoint could not be reached, or answered 5xx. Never a denial. */
@@ -106,6 +111,8 @@ export interface Workeasy360Identity {
   /** The provider's sign-in, present once a back-channel logout URI is registered. */
   sid?: string | undefined;
   aal?: number | undefined;
+  /** ADR-078's product_role, only when it matches PRODUCT_ROLE_PATTERN. It never grants anything by itself: see roles.ts. */
+  productRole?: string | undefined;
   /** The raw ID token, kept only as id_token_hint for "sign out of WorkEasy360 too". */
   idToken: string;
 }
@@ -422,6 +429,7 @@ export class Workeasy360Client {
       organizationName,
       sid,
       aal: typeof payload.aal === "number" ? payload.aal : undefined,
+      productRole: typeof payload.product_role === "string" && PRODUCT_ROLE_PATTERN.test(payload.product_role) ? payload.product_role : undefined,
       idToken,
     };
   }
@@ -501,6 +509,32 @@ export class Workeasy360Client {
     const parameters: Record<string, string> = { post_logout_redirect_uri: options.postLogoutRedirectUri };
     if (options.idTokenHint) parameters.id_token_hint = options.idTokenHint;
     return oidc.buildEndSessionUrl(config, parameters);
+  }
+
+  // --- automatic setup (ADR-074 §3) ------------------------------------------------------
+
+  /** The client key's public half as a JWK, for /.well-known/workeasy360-sso. Never a private member. */
+  async publicJwk(): Promise<{ kty: string; kid: string; alg: "RS256" | "ES256"; use: "sig"; n?: string; e?: string; crv?: string; x?: string; y?: string }> {
+    const { alg } = await this.key();
+    const jwk = createPublicKey(createPrivateKey(this.options.privateKeyPem)).export({ format: "jwk" });
+    // Copy only the public members, so a private one can never slip through.
+    const pick = (name: "n" | "e" | "crv" | "x" | "y") => (typeof jwk[name] === "string" ? { [name]: jwk[name] } : {});
+    return { kty: String(jwk.kty), ...pick("n"), ...pick("e"), ...pick("crv"), ...pick("x"), ...pick("y"), kid: this.options.keyId, alg, use: "sig" };
+  }
+
+  /** Proves this deployment holds the registered key: iss = sub = client id, aud = <issuer>/sso-setup, nonce = the challenge. */
+  async setupProof(challenge: string): Promise<string> {
+    const { key, alg } = await this.key();
+    const issuedAt = Math.floor(this.now() / 1000);
+    return new SignJWT({ nonce: challenge })
+      .setProtectedHeader({ alg, kid: this.options.keyId, typ: SETUP_PROOF_TYPE })
+      .setIssuer(this.clientId)
+      .setSubject(this.clientId)
+      .setAudience(`${this.issuer}/sso-setup`)
+      .setIssuedAt(issuedAt)
+      .setExpirationTime(issuedAt + SETUP_PROOF_LIFETIME_SECONDS)
+      .setJti(randomUUID())
+      .sign(key);
   }
 
   // --- the entitlement API --------------------------------------------------------------

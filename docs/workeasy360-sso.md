@@ -1,6 +1,6 @@
 # Sign-in with WorkEasy360 Accounts
 
-The merchant admin of Workeasy AI Commerce can sign people in with **WorkEasy360 Accounts**, the identity provider of the WorkEasy360 product family. The admin never sees a WorkEasy360 password. It receives an ID token that names:
+The merchant admin of WorkEasy Commerce can sign people in with **WorkEasy360 Accounts**, the identity provider of the WorkEasy360 product family. The admin never sees a WorkEasy360 password. It receives an ID token that names:
 
 - the person (`sub`);
 - the WorkEasy360 organization they chose (`organization_id`);
@@ -23,7 +23,33 @@ In WorkEasy360 a person works in an **organization**. Here an organization **own
 - **People:** the person is linked on **(issuer, sub)**, never on email. In each store of the organization:
   - an active membership keeps its role;
   - a revoked one stays revoked, because a store administrator removed the person;
-  - with none yet, one is created with `WORKEASY360_DEFAULT_ROLE` (`staff`).
+  - with none yet, one is created with the role the ID token's `product_role` maps to (ADR-078), or `WORKEASY360_DEFAULT_ROLE` (`staff`) without a known one.
+  - The mapping is in `apps/api/src/workeasy360/roles.ts`: `admin` → admin, `member`/`staff` → staff, `fulfillment` → fulfillment, `viewer`/`analyst` → analyst. **Provisional** until the platform's `docs/auto-trial/product-roles.md` (section 3 for `ai_commerce`) is available. A claim is accepted only as `^[a-z][a-z0-9_]{1,31}# Sign-in with WorkEasy360 Accounts
+
+The merchant admin of WorkEasy Commerce can sign people in with **WorkEasy360 Accounts**, the identity provider of the WorkEasy360 product family. The admin never sees a WorkEasy360 password. It receives an ID token that names:
+
+- the person (`sub`);
+- the WorkEasy360 organization they chose (`organization_id`);
+- this product (`product_code`).
+
+It then keeps its own session, authorizes on organization and store role, asks WorkEasy360 whether the organization is still entitled, and ends the session when WorkEasy360 says so (back-channel logout).
+
+It is **off** until `WORKEASY360_ISSUER` is set. Email and password sign-in keeps working unless `WORKEASY360_SSO_ONLY=true` ([Migration](#migration-safety)).
+
+**Shoppers are not affected.** The storefront and its customers never use WorkEasy360; only the merchant admin does.
+
+## Organizations own stores
+
+In WorkEasy360 a person works in an **organization**. Here an organization **owns stores** (`stores.workeasy360_organization_id`), one or several, and a WorkEasy360 session is bound to the one organization its ID token named:
+
+- **It reaches only that organization's stores.** Any other store answers 404, as for a non-member, even when the person also belongs to stores elsewhere. `GET /api/v1/me` lists only that organization's stores.
+- **The organization's first store** is created by its first person, in the admin's existing "Create your store" step, because a store needs a public address, a currency and a country the merchant chooses. That person becomes its owner.
+- **More stores:** an owner of one of the organization's stores can add another. Another member gets 403 `WORKEASY360_STORES`. With `WORKEASY360_PROVISION_STORES=false`, nobody creates stores through WorkEasy360; only stores the operator links can be signed in to, and an organization without one is refused (`no_store`).
+- **Existing stores** are linked to an organization by the operator: `link-workeasy360-organization <store> <organization>`.
+- **People:** the person is linked on **(issuer, sub)**, never on email. In each store of the organization:
+  - an active membership keeps its role;
+  - a revoked one stays revoked, because a store administrator removed the person;
+, never gives owner (only a store's creator is its owner), and is applied only when the membership is created. `organization_roles` is never read.
 
   Someone revoked from every store of the organization is refused (`membership_revoked`).
 - **Roles:** inside a store, the role decides, as before. Authorization is organization plus role, never `sub` alone. An invitation to a store of another organization is refused for a WorkEasy360 session (403 `WORKEASY360_OTHER_ORGANIZATION`).
@@ -85,9 +111,24 @@ The receiver answers:
 - **Sign out** (`POST /auth/logout`) ends the admin session only.
 - **Sign out of WorkEasy360 too** (`POST /auth/logout?workeasy360=1`, shown for a WorkEasy360 session) first ends the admin session. It then sends the browser to WorkEasy360's `end_session_endpoint` with `id_token_hint`, `client_id` and the registered `WORKEASY360_POST_LOGOUT_REDIRECT_URI`. WorkEasy360 asks the person to confirm.
 
+## One login: opening the admin directly (SSO-only)
+
+With `WORKEASY360_SSO_ONLY=true` (integration guide §6b, `one-login.md`):
+
+- Opening a store page (`/s/...`) with no session goes, through the admin's proxy (`apps/admin/src/proxy.ts`), to `GET /auth/workeasy360/auto?next=<page>`, which starts a WorkEasy360 sign-in with no organization hint. WorkEasy360 signs the person in silently, asks them first, or shows its central sign-in.
+- It never starts by itself on the sign-in page (`/`), after a sign-out of this product in this browser (both sign-outs set the browser-session cookie `__Host-wec_signed_out`; the next sign-in clears it), or within 60 seconds of an automatic start that did not end in a session (the loop guard `__Host-wec_w360_auto`).
+- A browser that still has a session cookie, even an ended one, is never redirected: the page explains why access ended. API calls are never redirected; they answer 401.
+- `next` (or `returnTo`) is honoured only for a store page the person can open.
+
+Without SSO-only nothing starts by itself: the sign-in page offers both ways in.
+
+## Automatic setup: `/.well-known/workeasy360-sso`
+
+The admin host serves the ADR-074 §3 compatibility document (`schema: workeasy360-sso/1`): product code, client id, issuer, `private_key_jwt`, launch, callback, post-logout and back-channel addresses, and the **public** half of the client key. With `?challenge=` it adds a proof signed with the private key (`typ: w360-sso-setup+jwt`, `aud: <issuer>/sso-setup`, `nonce`: the challenge, 2 minutes). Super Admin reads it to fill in the integration and checks the deployment holds the key.
+
 ## Register in Super Admin
 
-The platform catalog has **no `ai_commerce` product yet**: create it first, or set `WORKEASY360_PRODUCT_CODE` to whatever code it gets. Then, under Product → Integration:
+The platform catalog lists `ai_commerce` (`infra/ecosystem/products.json` in Unified Accounts), but with addresses on `commerce.workeasy360.com`, which is the **storefront**: it does not serve `/auth/*`. They must be on the admin host. Under Product → Integration:
 
 | Field | Value |
 |---|---|
@@ -111,8 +152,9 @@ openssl pkey -in workeasy360-commerce.pem -pubout -out workeasy360-commerce.pub.
 
 WorkEasy360 activates an integration only once **every hostname in it is proven by a DNS TXT record** (`_w360-product-verify.<host>`, ADR-070).
 
-- The deployed admin runs on `admin.52-74-204-245.sslip.io`. Nobody here controls the `sslip.io` zone, so it **cannot be proven**. A real hostname on `workeasy360.com` (or another owned domain) for the admin is a prerequisite for going live.
-- **Conflict to resolve:** `docs/deployment.md` and `infra/aws/env.example` planned `admin.workeasy360.com` for this admin. **That hostname is already WorkEasy360's Super Admin portal.** Choose another one, for example `commerce-admin.workeasy360.com`, with the platform team. No DNS has been changed.
+- The admin is live on **`commerce-admin.workeasy360.com`** (December 2026) and the storefront on `commerce.workeasy360.com`. Prove `commerce-admin.workeasy360.com`; every address of the integration is on it.
+- The old `admin.52-74-204-245.sslip.io` is gone: that address now belongs to someone else. Never register or link it.
+- `admin.workeasy360.com` is WorkEasy360's Super Admin portal, not this admin.
 
 ## Environment
 
@@ -131,7 +173,7 @@ All names are those of the WorkEasy360 integration kit's `.env.example`.
 | `WORKEASY360_SSO_ONLY` | `false` | `true`: WorkEasy360 is the only way into the admin. |
 | `WORKEASY360_DEFAULT_ROLE` | `staff` | Role in an organization's store for someone who is not a member yet. |
 | `WORKEASY360_PROVISION_STORES` | `true` | `false`: only stores linked by the operator can be signed in to. |
-| `WORKEASY360_PURCHASE_URL` | the issuer | The "Get Workeasy AI Commerce" link on the no-access page. |
+| `WORKEASY360_PURCHASE_URL` | the issuer | The WorkEasy360 Store, linked from the no-access pages (e.g. `https://store.workeasy360.com`). |
 
 `ISSUER`, `CLIENT_ID`, `KEY_ID` and `PRIVATE_KEY_FILE` must all be set, or none. The API refuses to start otherwise, or with a trailing slash, a non-https issuer in production, a redirect URI elsewhere, or `OIDC_ISSUER_URL` equal to the WorkEasy360 issuer.
 
@@ -227,6 +269,5 @@ curl -s -o /dev/null -w '%{http_code}\n' -H 'Cookie: wec_session=<value>' http:/
 
 ## Not covered yet
 
-- **Automatic start** for SSO-only products (integration guide §6b): when someone opens the admin with no session, it shows its sign-in page with "Continue with WorkEasy360" rather than starting the sign-in by itself.
 - A store is linked to one organization at a time. Moving a store between organizations is a deliberate database change.
 - `prompt=login` ("confirm it's you") for sensitive actions is not used.

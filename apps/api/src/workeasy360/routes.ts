@@ -6,6 +6,7 @@ import type { Logger } from "@workeasy/observability";
 import { clearCookie, parseCookies, serializeCookie } from "../http/cookies.js";
 import { requestIdOf, requestLog } from "../http/request-context.js";
 import { Workeasy360Error } from "./client.js";
+import { joinRole } from "./roles.js";
 import type { Workeasy360Runtime } from "./runtime.js";
 
 /** How long a sign-in may take between the redirect to WorkEasy360 and the callback. */
@@ -19,6 +20,10 @@ const MAX_STARTS_PER_MINUTE = 600;
 const MAX_CALLBACKS_PER_MINUTE = 1200;
 /** Back-channel logout tokens a minute: one per sign-in WorkEasy360 ends here. */
 const MAX_LOGOUTS_PER_MINUTE = 1200;
+/** One-login loop guard (integration guide §6b.2): no second automatic start within this time. */
+export const AUTO_START_GUARD_SECONDS = 60;
+/** ADR-074 §3: the platform's challenge is a URL-safe random string. */
+const CHALLENGE_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Admin pages someone may be sent back to after signing in: a store's pages. */
 const STORE_PATH = /^\/s\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(\/[A-Za-z0-9/_-]{0,300})?$/i;
@@ -40,6 +45,7 @@ export type SsoErrorCode =
   | "email_unverified"
   | "wrong_organization"
   | "not_entitled"
+  | "no_seat"
   | "membership_inactive"
   | "organization_inactive"
   | "integration_suspended"
@@ -54,6 +60,8 @@ const PROVIDER_ERRORS: Record<string, SsoErrorCode> = {
   access_denied: "cancelled",
   invalid_grant: "expired",
   product_not_entitled: "not_entitled",
+  // ADR-074 §1: the only refusals that may follow the chooser, each with its own page.
+  product_no_seat: "no_seat",
   membership_inactive: "membership_inactive",
   organization_inactive: "organization_inactive",
   integration_suspended: "integration_suspended",
@@ -98,6 +106,47 @@ function codeForError(err: unknown): SsoErrorCode {
   return "unavailable";
 }
 
+/** The sign-out marker (integration guide §6b.2). auth.ts sets it on both sign-outs; a sign-in clears it. */
+export function signedOutCookieName(secure: boolean): string {
+  return secure ? "__Host-wec_signed_out" : "wec_signed_out";
+}
+
+/**
+ * GET /.well-known/workeasy360-sso (ADR-074 §3, schema workeasy360-sso/1): what this deployment registered,
+ * its public signing key, and with ?challenge= a proof that it holds the private one. Public keys only.
+ */
+export function workeasy360WellKnown(runtime: Workeasy360Runtime, adminOrigin: string, logger: Logger) {
+  return async (req: express.Request, res: Response): Promise<void> => {
+    res.set("Cache-Control", "no-store");
+    const { client, settings } = runtime;
+    const auth = (path: string) => new URL(`/auth/workeasy360${path}`, adminOrigin).toString();
+    try {
+      const raw = req.query.challenge;
+      if (raw !== undefined && (typeof raw !== "string" || !CHALLENGE_PATTERN.test(raw))) {
+        res.status(400).json({ error: "invalid_challenge" });
+        return;
+      }
+      res.json({
+        schema: "workeasy360-sso/1",
+        connector: { name: "workeasy-commerce", version: "1.0.0" },
+        product_code: settings.productCode,
+        client_id: client.clientId,
+        issuer: settings.issuer,
+        token_endpoint_auth_method: "private_key_jwt",
+        launch_url: auth("/start"),
+        redirect_uris: [settings.redirectUri],
+        post_logout_redirect_uris: [settings.postLogoutRedirectUri],
+        backchannel_logout_uri: auth("/backchannel-logout"),
+        jwks: { keys: [await client.publicJwk()] },
+        ...(typeof raw === "string" ? { proof: await client.setupProof(raw) } : {}),
+      });
+    } catch (err) {
+      logger.warn({ err }, "workeasy360 setup document unavailable");
+      res.status(503).json({ error: "temporarily_unavailable" });
+    }
+  };
+}
+
 function describe(err: unknown): string {
   if (err instanceof SignInRefused || err instanceof Workeasy360Error) return err.detail || (err instanceof Workeasy360Error ? err.code : "");
   return err instanceof Error ? err.name : "unknown";
@@ -137,6 +186,10 @@ export function workeasy360Router(options: Workeasy360RouterOptions): Router {
   // `__Host-`: only this exact host can have set it, so a sibling domain cannot plant a flow (login CSRF).
   const flowCookie = secure ? "__Host-wec_w360_flow" : "wec_w360_flow";
   const flowCookiePath = secure ? "/" : "/auth/workeasy360";
+  // One-login (integration guide §6b.2): a sign-out marker that stops automatic starts until the next sign-in,
+  // and a 60-second loop guard. Both host-only; the marker is a browser-session cookie.
+  const markerCookie = signedOutCookieName(secure);
+  const guardCookie = secure ? "__Host-wec_w360_auto" : "wec_w360_auto";
   // Ceilings per minute for this server. The API sits behind the admin's proxy, so a per-address limit would
   // count everyone as one address: each route has one shared budget instead. The start ceiling bounds the
   // stored flows; the callback and back-channel ceilings bound token exchanges and signature checks.
@@ -166,12 +219,37 @@ export function workeasy360Router(options: Workeasy360RouterOptions): Router {
     return typeof raw === "string" && STORE_PATH.test(raw) ? raw : undefined;
   }
 
+  /**
+   * A page navigation with no session of ours (the admin's proxy sends it here): start a WorkEasy360
+   * sign-in straight away when this deployment is SSO-only, unless the person signed out of this product in
+   * this browser (marker) or an automatic start already ran in the last 60 seconds (loop guard). Otherwise
+   * the sign-in page, with "Continue with WorkEasy360". Never for API calls: they answer 401 as before.
+   */
+  router.get("/auto", async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    const next = parseReturnTo(req.query.next);
+    const cookies = parseCookies(req.get("cookie"));
+    const signInPage = new URL("/", adminOrigin).toString();
+    const presented = cookies.get(options.sessionCookie);
+    try {
+      if (presented && (await identityRepo.resolveSession(db, presented))) return res.redirect(303, new URL(next ?? "/", adminOrigin).toString());
+    } catch {
+      return res.redirect(303, signInPage);
+    }
+    if (!settings.ssoOnly || cookies.has(markerCookie) || cookies.has(guardCookie)) return res.redirect(303, signInPage);
+    res.append("Set-Cookie", serializeCookie(guardCookie, "1", { path: "/", secure, maxAgeSeconds: AUTO_START_GUARD_SECONDS }));
+    const start = new URL("/auth/workeasy360/start", adminOrigin);
+    if (next) start.searchParams.set("next", next);
+    res.redirect(303, start.toString());
+  });
+
   router.get("/start", signInCeiling(MAX_STARTS_PER_MINUTE, "started"), async (req, res) => {
     res.set("Cache-Control", "no-store");
     const raw = typeof req.query.organization === "string" ? req.query.organization : "";
     // Only a UUID is forwarded; anything else is dropped and the provider shows its own chooser.
     const organizationId = UUID_PATTERN.test(raw) ? raw.toLowerCase() : undefined;
-    const returnTo = parseReturnTo(req.query.returnTo);
+    // `next` is the integration guide's name (§6b.1); `returnTo` the one this product used first.
+    const returnTo = parseReturnTo(req.query.next) ?? parseReturnTo(req.query.returnTo);
     try {
       const request = await client.beginLogin({ organizationId });
       const flowId = randomBytes(32).toString("base64url");
@@ -229,7 +307,8 @@ export function workeasy360Router(options: Workeasy360RouterOptions): Router {
         subject: identity.subject,
         displayName: identity.name ?? identity.email,
         organizationId: identity.organizationId,
-        defaultRole: settings.defaultRole,
+        // product_role decides the role of a first membership only; an existing one keeps its role.
+        defaultRole: joinRole(identity.productRole, settings.defaultRole),
         provisionStores: settings.provisionStores,
         requestId: requestIdOf(res),
       });
@@ -251,6 +330,9 @@ export function workeasy360Router(options: Workeasy360RouterOptions): Router {
         "Set-Cookie",
         serializeCookie(options.sessionCookie, session.token, { path: "/", secure, maxAgeSeconds: options.sessionTtlMs / 1000 }),
       );
+      // Signed in again: automatic starts may resume, and the loop guard has done its job.
+      res.append("Set-Cookie", clearCookie(markerCookie, { path: "/", secure }));
+      res.append("Set-Cookie", clearCookie(guardCookie, { path: "/", secure }));
       requestLog(res, logger).info(
         {
           userId: outcome.userId,

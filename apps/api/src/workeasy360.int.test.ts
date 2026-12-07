@@ -526,3 +526,159 @@ describe("migration safety", () => {
     expect(MeResponseSchema.parse((await me(app, done.cookie!)).body).user.id).toBe(userId);
   });
 });
+
+describe("WorkEasy360 product roles (ADR-078)", () => {
+  it("maps product_role when someone joins a store, never to owner, and never changes an existing membership", async () => {
+    const { storeId, person } = await organizationWithStore();
+    newPerson({ organizationId: person.organizationId });
+    fake.tampering = { claims: { product_role: "admin" } };
+    const admin = await signIn();
+    expect((await store(app, admin.cookie!, storeId)).body).toMatchObject({ role: "admin" });
+
+    newPerson({ organizationId: person.organizationId });
+    fake.tampering = { claims: { product_role: "viewer" } };
+    const viewer = await signIn();
+    expect((await store(app, viewer.cookie!, storeId)).body).toMatchObject({ role: "analyst" });
+
+    // A claim never makes anyone an owner, and an unknown or malformed one is the default role.
+    for (const claim of ["owner", "Admin", "cashier"]) {
+      newPerson({ organizationId: person.organizationId });
+      fake.tampering = { claims: { product_role: claim } };
+      const joined = await signIn();
+      expect((await store(app, joined.cookie!, storeId)).body).toMatchObject({ role: "staff" });
+    }
+
+    // The role is set when the membership is created only: signing in again with another claim changes nothing.
+    newPerson({ ...fake.person });
+    fake.tampering = { claims: { product_role: "admin" } };
+    const again = await signIn();
+    expect((await store(app, again.cookie!, storeId)).body).toMatchObject({ role: "staff" });
+  });
+});
+
+describe("WorkEasy360 refusals that follow the chooser", () => {
+  it("shows its own page for product_no_seat, as for product_not_entitled", async () => {
+    fake.authorizeError = "product_no_seat";
+    expect(ssoError(await signIn())).toBe("no_seat");
+    fake.authorizeError = "product_not_entitled";
+    expect(ssoError(await signIn())).toBe("not_entitled");
+  });
+
+  it("refuses an expired ID token", async () => {
+    fake.tampering = { expired: true };
+    const done = await signIn();
+    expect(ssoError(done)).toBe("invalid_token");
+    expect(done.cookie).toBeUndefined();
+  });
+});
+
+describe("WorkEasy360 one login (integration guide §6b)", () => {
+  const storePage = `/s/${randomUUID()}/orders`;
+
+  it("starts a sign-in for a page visit with no session when SSO-only, once a minute at most", async () => {
+    const ssoOnly = makeApp(makeRuntime({ ssoOnly: true }));
+    const auto = await request(ssoOnly).get(`/auth/workeasy360/auto?next=${encodeURIComponent(storePage)}`);
+    expect(auto.status).toBe(303);
+    const start = new URL(auto.headers.location as string);
+    expect(start.pathname).toBe("/auth/workeasy360/start");
+    expect(start.searchParams.get("next")).toBe(storePage);
+    // No organization hint: WorkEasy360 uses the person's only organization or asks.
+    expect(start.searchParams.has("organization")).toBe(false);
+    const guard = cookieFrom(auto.headers["set-cookie"], "wec_w360_auto")!;
+    expect(String(auto.headers["set-cookie"])).toMatch(/wec_w360_auto=1; Path=\/; SameSite=Lax; HttpOnly; Max-Age=60/);
+
+    // The loop guard: a second automatic start within 60 seconds shows the sign-in page instead.
+    const looped = await request(ssoOnly).get(`/auth/workeasy360/auto?next=${encodeURIComponent(storePage)}`).set("Cookie", guard);
+    expect(looped.headers.location).toBe(`${TEST_ADMIN_ORIGIN}/`);
+
+    // An address that is not a same-site store page is dropped, never followed.
+    const offsite = await request(ssoOnly).get("/auth/workeasy360/auto?next=https%3A%2F%2Fevil.example%2F");
+    expect(new URL(offsite.headers.location as string).searchParams.has("next")).toBe(false);
+  });
+
+  it("never starts by itself when the product is not SSO-only, or right after a sign-out", async () => {
+    expect((await request(app).get(`/auth/workeasy360/auto?next=${encodeURIComponent(storePage)}`)).headers.location).toBe(`${TEST_ADMIN_ORIGIN}/`);
+
+    const ssoOnly = makeApp(makeRuntime({ ssoOnly: true }));
+    const done = await signIn(ssoOnly);
+    const out = await request(ssoOnly).post("/auth/logout").set("Cookie", done.cookie!).set("Origin", TEST_ADMIN_ORIGIN);
+    const marker = cookieFrom(out.headers["set-cookie"], "wec_signed_out")!;
+    expect(marker).toBe("wec_signed_out=1");
+    // A browser-session cookie: no Max-Age, so it ends with the browser.
+    expect(String(out.headers["set-cookie"])).toMatch(/wec_signed_out=1; Path=\/; SameSite=Lax; HttpOnly(,|$)/);
+    expect((await request(ssoOnly).get(`/auth/workeasy360/auto?next=${encodeURIComponent(storePage)}`).set("Cookie", marker)).headers.location).toBe(`${TEST_ADMIN_ORIGIN}/`);
+
+    // The next sign-in clears the marker and the loop guard.
+    const back = await signIn(ssoOnly, { cookie: marker });
+    expect(String(back.res.headers["set-cookie"])).toMatch(/wec_signed_out=; Path=\/; SameSite=Lax; HttpOnly; Max-Age=0/);
+    expect(String(back.res.headers["set-cookie"])).toMatch(/wec_w360_auto=; Path=\/; SameSite=Lax; HttpOnly; Max-Age=0/);
+  });
+
+  it("sends someone who still has a session to the page, and honours next at the start", async () => {
+    const ssoOnly = makeApp(makeRuntime({ ssoOnly: true }));
+    const { storeId, cookie } = await organizationWithStore(ssoOnly);
+    const page = `/s/${storeId}/orders`;
+    expect((await request(ssoOnly).get(`/auth/workeasy360/auto?next=${encodeURIComponent(page)}`).set("Cookie", cookie)).headers.location).toBe(`${TEST_ADMIN_ORIGIN}${page}`);
+    // The guide's `next` is honoured like `returnTo`: back to that store page after signing in.
+    const start = await request(ssoOnly).get(`/auth/workeasy360/start?next=${encodeURIComponent(page)}`);
+    const flowCookie = cookieFrom(start.headers["set-cookie"], "wec_w360_flow")!;
+    const authorize = await fetch(start.headers.location as string, { redirect: "manual" });
+    const callback = new URL(authorize.headers.get("location")!);
+    const res = await request(ssoOnly).get(callback.pathname + callback.search).set("Cookie", flowCookie);
+    expect(res.headers.location).toBe(`${TEST_ADMIN_ORIGIN}${page}`);
+  });
+});
+
+describe("WorkEasy360 automatic setup (ADR-074 §3)", () => {
+  it("serves the compatibility document with public keys only, and a proof for the platform's challenge", async () => {
+    const challenge = "Zk3o_Qm9-challenge-for-this-setup-0123456789";
+    const res = await request(app).get(`/.well-known/workeasy360-sso?challenge=${challenge}`);
+    expect(res.status).toBe(200);
+    expect(res.headers["cache-control"]).toBe("no-store");
+    expect(res.body).toMatchObject({
+      schema: "workeasy360-sso/1",
+      product_code: "ai_commerce",
+      client_id: CLIENT_ID,
+      issuer: fake.issuer,
+      token_endpoint_auth_method: "private_key_jwt",
+      launch_url: `${TEST_ADMIN_ORIGIN}/auth/workeasy360/start`,
+      redirect_uris: [REDIRECT_URI],
+      post_logout_redirect_uris: [POST_LOGOUT_URI],
+      backchannel_logout_uri: `${TEST_ADMIN_ORIGIN}/auth/workeasy360/backchannel-logout`,
+    });
+    const [key] = res.body.jwks.keys;
+    expect(res.body.jwks.keys).toHaveLength(1);
+    expect(key).toMatchObject({ kid: keys.keyId, alg: "ES256", kty: "EC", crv: "P-256", use: "sig" });
+    // No private member, ever.
+    for (const member of ["d", "p", "q", "dp", "dq", "qi", "k"]) expect(key).not.toHaveProperty(member);
+
+    const { importJWK, jwtVerify } = await import("jose");
+    const proof = await jwtVerify(res.body.proof as string, await importJWK(key, "ES256"), {
+      issuer: CLIENT_ID,
+      subject: CLIENT_ID,
+      audience: `${fake.issuer}/sso-setup`,
+      typ: "w360-sso-setup+jwt",
+      requiredClaims: ["iat", "exp", "nonce"],
+    });
+    expect(proof.payload.nonce).toBe(challenge);
+    expect(proof.payload.exp! - proof.payload.iat!).toBeLessThanOrEqual(300);
+
+    // Without a challenge: the document, no proof. A malformed challenge is refused.
+    expect((await request(app).get("/.well-known/workeasy360-sso")).body).not.toHaveProperty("proof");
+    expect((await request(app).get("/.well-known/workeasy360-sso?challenge=short")).status).toBe(400);
+    expect((await request(app).get("/.well-known/workeasy360-sso?challenge=has%20spaces%20in%20it%20xxxxxxxx")).status).toBe(400);
+  });
+});
+
+describe("centralized sign-up", () => {
+  it("creates no account through password sign-up once WorkEasy360 is the only way in", async () => {
+    const ssoOnly = makeApp(makeRuntime({ ssoOnly: true }));
+    const email = `newcomer.${randomUUID().slice(0, 8)}@example.test`;
+    const signUp = await request(ssoOnly).post("/auth/password/signup").set("Origin", TEST_ADMIN_ORIGIN).send({ email, password: "a long password" });
+    expect(signUp.status).toBe(403);
+    expect(signUp.body.code).toBe("PASSWORD_SIGN_IN_DISABLED");
+    expect(cookieFrom(signUp.headers["set-cookie"], "wec_session")).toBeUndefined();
+    // The account was never created: signing in with it later fails even with password sign-in on.
+    expect((await request(app).post("/auth/password/login").set("Origin", TEST_ADMIN_ORIGIN).send({ email, password: "a long password" })).status).toBe(401);
+  });
+});

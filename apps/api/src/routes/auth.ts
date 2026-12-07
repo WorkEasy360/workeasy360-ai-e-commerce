@@ -8,7 +8,7 @@ import { clearCookie, parseCookies, serializeCookie } from "../http/cookies.js";
 import { sendProblem } from "../http/problem.js";
 import { requestLog } from "../http/request-context.js";
 import { requireSameOrigin } from "../http/same-origin.js";
-import { workeasy360Router } from "../workeasy360/routes.js";
+import { signedOutCookieName, workeasy360Router } from "../workeasy360/routes.js";
 import type { Workeasy360Runtime } from "../workeasy360/runtime.js";
 import { LOGIN_TRANSACTION_MAX_AGE_MS, sealLoginTransaction, unsealLoginTransaction } from "../identity/login-transaction.js";
 import {
@@ -140,6 +140,9 @@ function signInRouter(options: SignInOptions): Router {
       log.info({ userId: session.userId, sessionId: session.sessionId, workeasy360: Boolean(endSession) }, "user signed out");
     }
     res.append("Set-Cookie", clearCookie(sessionCookie, { path: "/", secure }));
+    // Both sign-outs leave the one-login marker (integration guide §6b.2): no silent sign-in straight after
+    // signing out. A browser-session cookie; the next sign-in clears it.
+    if (w360) res.append("Set-Cookie", serializeCookie(signedOutCookieName(secure), "1", { path: "/", secure }));
     res.set("Cache-Control", "no-store");
     res.redirect(303, endSession ? endSession.toString() : options.home(options.parseReturnTo(req.query.returnTo)));
   });

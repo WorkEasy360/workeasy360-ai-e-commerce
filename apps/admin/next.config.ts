@@ -26,6 +26,8 @@ const nextConfig: NextConfig = {
     return [
       { source: "/api/:path*", destination: `${apiInternalUrl}/api/:path*` },
       { source: "/auth/:path*", destination: `${apiInternalUrl}/auth/:path*` },
+      // WorkEasy360 automatic setup (ADR-074 §3), served by the API on the admin host.
+      { source: "/.well-known/workeasy360-sso", destination: `${apiInternalUrl}/.well-known/workeasy360-sso` },
       // Payment gateway webhooks, when the API has no public address of its own.
       { source: "/webhooks/:path*", destination: `${apiInternalUrl}/webhooks/:path*` },
       // Product and collection images (a redirect to a signed storage URL).
