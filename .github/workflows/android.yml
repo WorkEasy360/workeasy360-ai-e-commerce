@@ -1,0 +1,83 @@
+# Builds the merchant admin Android app (android/) and keeps the APK as a
+# downloadable artifact of the run: Actions → "Android app" → a run → Artifacts.
+#
+# Optional repository secrets for a stable signing key (updates install over
+# the previous version, and the app can be verified with assetlinks.json):
+#   ANDROID_KEYSTORE_BASE64  the .jks file, base64-encoded
+#   ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD
+# Without them the APK is signed with the runner's throwaway debug key.
+name: Android app
+
+on:
+  push:
+    branches: [main, "feat/**"]
+    paths:
+      - "android/**"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    name: Build the admin APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Signing key (when the secrets are set)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "Signing with the release key."
+          else
+            echo "::warning::No ANDROID_KEYSTORE_BASE64 secret: the APK is signed with a throwaway debug key."
+          fi
+
+      - name: Build
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: gradle --no-daemon assembleRelease
+
+      - name: Name the APK and show its signing fingerprint
+        run: |
+          apk="workeasy-commerce-admin-${GITHUB_RUN_NUMBER}.apk"
+          mkdir -p out
+          cp android/app/build/outputs/apk/release/app-release.apk "out/$apk"
+          apksigner="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner"
+          sha="$("$apksigner" verify --print-certs "out/$apk" | grep -m1 'SHA-256 digest' | awk '{print $NF}' | sed 's/../&:/g;s/:$//' | tr a-f A-F)"
+          {
+            echo "### $apk"
+            echo
+            echo "Download it from **Artifacts** below this summary."
+            echo
+            echo "Signing certificate SHA-256 (for \`/.well-known/assetlinks.json\`): \`$sha\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workeasy-commerce-admin-apk
+          path: out/*.apk
+          if-no-files-found: error
+          retention-days: 30

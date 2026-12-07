@@ -12,3 +12,4 @@
 infra/aws/.env
 infra/aws/.env.*
 infra/aws/releases.log
+android
