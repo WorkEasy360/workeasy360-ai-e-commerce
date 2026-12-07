@@ -1,0 +1,12 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.workeasy360.commerce.admin",
+      "sha256_cert_fingerprints": [
+        "79:5D:52:6A:E1:B5:7F:FF:4E:21:74:AA:3D:2D:25:B3:43:EA:A2:CC:48:AA:94:E9:72:21:69:F1:61:95:61:CD"
+      ]
+    }
+  }
+]
